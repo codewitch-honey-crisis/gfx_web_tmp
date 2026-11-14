@@ -775,9 +775,38 @@ class PathGeometry {
         return b;
     }
 }
+// A <rect>, drawn with the canvas's rectangle()/rounded_rectangle() primitives.
+class RectGeometry {
+    constructor(x, y, w, h, rx, ry) {
+        this.type = "rect"; this.x = x; this.y = y; this.w = w; this.h = h;
+        // either corner radius being zero gives square corners (as in rectPath)
+        this.rounded = rx > 0 && ry > 0;
+        this.rx = this.rounded ? rx : 0; this.ry = this.rounded ? ry : 0;
+    }
+    getBounds() {
+        const b = new Bounds();
+        b.add(this.x, this.y);
+        b.add(this.x + this.w, this.y + this.h);
+        return b;
+    }
+    // the SVG-exact outline, which starts at (x + rx, y)
+    toPath() { return rectPath(this.x, this.y, this.w, this.h, this.rx, this.ry); }
+}
 class EllipseGeometry {
     constructor(cx, cy, rx, ry) { this.type = "ellipse"; this.cx = cx; this.cy = cy; this.rx = rx; this.ry = ry; }
     get isCircle() { return this.rx === this.ry; }
+    // the SVG-exact outline: four quarter-ellipse cubics starting at (cx + rx, cy), clockwise
+    toPath() {
+        const { cx, cy, rx, ry } = this, k = 0.5522847498307936, kx = rx * k, ky = ry * k;
+        const g = new PathGeometry();
+        g.moveTo(cx + rx, cy, cx + rx, cy);
+        g.cubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry, cx + rx, cy);
+        g.cubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy, cx, cy + ry);
+        g.cubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry, cx - rx, cy);
+        g.cubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy, cx, cy - ry);
+        g.close();
+        return g;
+    }
     getBounds() {
         const b = new Bounds();
         b.add(this.cx - this.rx, this.cy - this.ry);
@@ -791,6 +820,10 @@ class EllipseGeometry {
 // circle()/ellipse() add a move, four cubics and a close.
 const SEGMENT_ELEMENTS = { move: 2, line: 2, quad: 4, cubic: 4, arc: 16, close: 2 };
 const ELLIPSE_ELEMENTS = 20;
+// rectangle() adds a move, four lines (the last back to the start) and a close;
+// rounded_rectangle() adds a move, four cubics, four lines and a close.
+const RECT_ELEMENTS = 12;
+const ROUNDED_RECT_ELEMENTS = 28;
 
 const isPathCommand = (c) => "MmZzLlHhVvCcSsQqTtAa".indexOf(c) >= 0;
 // returns { geometry, error }. Rendering stops at the first error (per the SVG error handling rules).
@@ -1238,7 +1271,7 @@ class Generator {
                 if (ryo !== null && ryo < 0) ryo = null;
                 let rx = rxo ?? ryo ?? 0, ry = ryo ?? rxo ?? 0;
                 rx = Math.min(rx, w / 2); ry = Math.min(ry, h / 2);
-                return rectPath(x, y, w, h, rx, ry);
+                return new RectGeometry(x, y, w, h, rx, ry);
             }
             case "circle": {
                 const r = this.L(e, "r", "other", s);
@@ -1334,6 +1367,20 @@ class Generator {
         this.w.line(statement);
     }
 
+    // fill_color()/stroke_color() also switch the paint type to solid, so a color change needs no
+    // paint_type(solid) call; that's only needed when the color is unchanged but the paint type isn't solid
+    setSolid(prefix, color) {
+        const solid = `cvs.${prefix}_paint_type(gfx::paint_type::solid);`;
+        const statement = `cvs.${prefix}_color(${this.colorCpp(color)});`;
+        if (this.state.get(`${prefix}_color`) !== statement) {
+            this.state.set(`${prefix}_color`, statement);
+            this.state.set(`${prefix}_paint_type`, solid);
+            this.w.line(statement);
+        } else {
+            this.set(`${prefix}_paint_type`, solid);
+        }
+    }
+
     emitGradient(prefix, p) {
         const w = this.w;
         w.line(`gfx::gradient_stop ${prefix}_stops[] = {`);
@@ -1371,7 +1418,7 @@ class Generator {
         if (!s.display) return;
         this.warnIgnoredEffects(e);
         const ctm = matMul(this.localTransform(e), parentCtm);
-        const geo = this.buildGeometry(e, s);
+        let geo = this.buildGeometry(e, s);
         if (!geo || !s.visible) return;
         const bounds = geo.getBounds();
         let fill = this.resolvePaint(s.fill, s, bounds, "fill");
@@ -1380,6 +1427,15 @@ class Generator {
         if (fillOpacity <= 0) fill = { kind: "none" };
         if (strokeOpacity <= 0) stroke = { kind: "none" };
         if (fill.kind === "none" && stroke.kind === "none") return;
+        // Rects keep the exact SVG path where the canvas primitives would draw something different:
+        // - rectangle()/rounded_rectangle() take inclusive bounds (x2 = x + w - 1) and normalize them,
+        //   so a width or height under 1 would swap the corners and grow the rect
+        // - rounded_rectangle() starts its outline on the left edge rather than at (x + rx, y),
+        //   which only shows when the stroke is dashed
+        // - circle()/ellipse() likewise start at the top rather than at (cx + rx, cy)
+        const dashed = stroke.kind !== "none" && s.dash;
+        if (geo.type === "rect" && (geo.w < 1 || geo.h < 1 || (geo.rounded && dashed))) geo = geo.toPath();
+        else if (geo.type === "ellipse" && dashed) geo = geo.toPath();
 
         ++stats.shapes;
         const tag = localName(e);
@@ -1399,8 +1455,7 @@ class Generator {
                 this.set("fill_paint_type", "cvs.fill_paint_type(gfx::paint_type::none);");
                 break;
             case "color":
-                this.set("fill_paint_type", "cvs.fill_paint_type(gfx::paint_type::solid);");
-                this.set("fill_color", `cvs.fill_color(${this.colorCpp(fill.color)});`);
+                this.setSolid("fill", fill.color);
                 break;
             case "url":
                 this.emitGradient("fill", fill);
@@ -1416,8 +1471,7 @@ class Generator {
                 this.set("stroke_paint_type", "cvs.stroke_paint_type(gfx::paint_type::none);");
                 break;
             case "color":
-                this.set("stroke_paint_type", "cvs.stroke_paint_type(gfx::paint_type::solid);");
-                this.set("stroke_color", `cvs.stroke_color(${this.colorCpp(stroke.color)});`);
+                this.setSolid("stroke", stroke.color);
                 break;
             case "url":
                 this.emitGradient("stroke", stroke);
@@ -1442,7 +1496,17 @@ class Generator {
         // Path building calls only fail when the path storage has to grow, and the routine reserves
         // enough for the largest shape up front, so only render() needs its result checked.
         let elements = 0;
-        if (geo.type === "ellipse") {
+        if (geo.type === "rect") {
+            // canvas rectangles take inclusive bounds: width = x2 - x1 + 1
+            const rc = `gfx::rectf(${w.F(geo.x)}, ${w.F(geo.y)}, ${w.F(geo.x + geo.w - 1)}, ${w.F(geo.y + geo.h - 1)})`;
+            if (geo.rounded) {
+                elements = ROUNDED_RECT_ELEMENTS;
+                w.line(`cvs.rounded_rectangle(${rc}, gfx::sizef(${w.F(geo.rx)}, ${w.F(geo.ry)}));`);
+            } else {
+                elements = RECT_ELEMENTS;
+                w.line(`cvs.rectangle(${rc});`);
+            }
+        } else if (geo.type === "ellipse") {
             elements = ELLIPSE_ELEMENTS;
             if (geo.isCircle) w.line(`cvs.circle(${w.Pt(geo.cx, geo.cy)}, ${w.F(geo.rx)});`);
             else w.line(`cvs.ellipse(${w.Pt(geo.cx, geo.cy)}, gfx::sizef(${w.F(geo.rx)}, ${w.F(geo.ry)}));`);
