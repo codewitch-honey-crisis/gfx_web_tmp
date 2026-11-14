@@ -795,18 +795,6 @@ class RectGeometry {
 class EllipseGeometry {
     constructor(cx, cy, rx, ry) { this.type = "ellipse"; this.cx = cx; this.cy = cy; this.rx = rx; this.ry = ry; }
     get isCircle() { return this.rx === this.ry; }
-    // the SVG-exact outline: four quarter-ellipse cubics starting at (cx + rx, cy), clockwise
-    toPath() {
-        const { cx, cy, rx, ry } = this, k = 0.5522847498307936, kx = rx * k, ky = ry * k;
-        const g = new PathGeometry();
-        g.moveTo(cx + rx, cy, cx + rx, cy);
-        g.cubicTo(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry, cx + rx, cy);
-        g.cubicTo(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy, cx, cy + ry);
-        g.cubicTo(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry, cx - rx, cy);
-        g.cubicTo(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy, cx, cy - ry);
-        g.close();
-        return g;
-    }
     getBounds() {
         const b = new Bounds();
         b.add(this.cx - this.rx, this.cy - this.ry);
@@ -1427,15 +1415,10 @@ class Generator {
         if (fillOpacity <= 0) fill = { kind: "none" };
         if (strokeOpacity <= 0) stroke = { kind: "none" };
         if (fill.kind === "none" && stroke.kind === "none") return;
-        // Rects keep the exact SVG path where the canvas primitives would draw something different:
-        // - rectangle()/rounded_rectangle() take inclusive bounds (x2 = x + w - 1) and normalize them,
-        //   so a width or height under 1 would swap the corners and grow the rect
-        // - rounded_rectangle() starts its outline on the left edge rather than at (x + rx, y),
-        //   which only shows when the stroke is dashed
-        // - circle()/ellipse() likewise start at the top rather than at (cx + rx, cy)
-        const dashed = stroke.kind !== "none" && s.dash;
-        if (geo.type === "rect" && (geo.w < 1 || geo.h < 1 || (geo.rounded && dashed))) geo = geo.toPath();
-        else if (geo.type === "ellipse" && dashed) geo = geo.toPath();
+        // rectangle()/rounded_rectangle() take inclusive bounds (x2 = x + w - 1) and normalize them, so a
+        // width or height under 1 would swap the corners and grow the rect; those keep the exact SVG path.
+        // (Since gfx 2.11.2 the primitives' outlines start where SVG's do, so dashed strokes match too.)
+        if (geo.type === "rect" && (geo.w < 1 || geo.h < 1)) geo = geo.toPath();
 
         ++stats.shapes;
         const tag = localName(e);
