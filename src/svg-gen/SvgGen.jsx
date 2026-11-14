@@ -21,7 +21,7 @@ function SvgGen() {
                     </svg>
                 </center>
             }>
-                <h2>GFX SVG generator</h2>
+                <h2>GFX SVG/TVG generator</h2>
                 <SvgGenerator />
             </Suspense>
         </>

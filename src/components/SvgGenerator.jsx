@@ -3,6 +3,7 @@ import { Light as SyntaxHighlighter } from 'react-syntax-highlighter';
 import cpplang from 'react-syntax-highlighter/dist/esm/languages/hljs/cpp';
 import { a11yDark, a11yLight } from 'react-syntax-highlighter/dist/esm/styles/hljs';
 import { svgGeneratePreview, svgMakeIdentifier, svgIsValidIdentifier, svgBaseName } from './Svg2Gfx';
+import { tvgToSvg, tvgIsTvg } from './Tvg2Svg';
 import './SvgGenerator.css';
 
 SyntaxHighlighter.registerLanguage('cpp', cpplang);
@@ -14,6 +15,9 @@ const isBrowserDarkTheme = () => {
 }
 const isSvgFile = (file) => {
     return file && (file.type === "image/svg+xml" || (file.name && file.name.toLowerCase().endsWith(".svg")));
+}
+const isTvgFile = (file) => {
+    return file && file.name && file.name.toLowerCase().endsWith(".tvg");
 }
 const formatNumber = (n) => {
     return n.toLocaleString();
@@ -27,6 +31,8 @@ const formatCounts = (obj, order) => {
     return keys.map((k) => `${k} ${formatNumber(obj[k])}`).join(", ");
 }
 const SEGMENT_ORDER = ["move", "line", "cubic", "quad", "arc", "close"];
+const TVG_COMMAND_ORDER = ["fill polygon", "fill rectangles", "fill path", "draw lines", "draw line loop",
+    "draw line strip", "draw line path", "outline fill polygon", "outline fill rectangles", "outline fill path", "text hint"];
 
 const SvgGenerator = () => {
     const [syntaxTheme, setSyntaxTheme] = useState(isBrowserDarkTheme() ? a11yDark : a11yLight);
@@ -39,7 +45,10 @@ const SvgGenerator = () => {
 
     const fileInput = useRef(null);
     const [file, setFile] = useState(undefined);
+    // SVG markup to generate from: the file itself, or the SVG a TVG file was converted to
     const [svgText, setSvgText] = useState(undefined);
+    // set when the file is a TinyVG: { info, warnings } from the conversion
+    const [tvg, setTvg] = useState(undefined);
     const [pictureUrl, setPictureUrl] = useState("");
     const [loadError, setLoadError] = useState("");
     const [prefix, setPrefix] = useState("");
@@ -53,28 +62,51 @@ const SvgGenerator = () => {
         return () => { if (pictureUrl) URL.revokeObjectURL(pictureUrl); };
     }, [pictureUrl]);
 
+    const clearFile = (f, error) => {
+        setFile(f);
+        setSvgText(undefined);
+        setTvg(undefined);
+        setPictureUrl("");
+        setLoadError(error);
+    }
     const loadFile = (f) => {
         if (!f) return;
         setLoadError("");
-        if (!isSvgFile(f)) {
-            setFile(f);
-            setSvgText(undefined);
-            setPictureUrl("");
-            setLoadError("Only SVG files are supported");
+        if (!isSvgFile(f) && !isTvgFile(f)) {
+            clearFile(f, "Only SVG and TVG files are supported");
             return;
         }
         const reader = new FileReader();
         reader.onload = (evt) => {
+            const data = evt.target.result;
+            let text;
+            let tvgResult;
+            // go by the content, so a TinyVG file with an .svg name (or the other way around) still works
+            if (tvgIsTvg(data)) {
+                try {
+                    tvgResult = tvgToSvg(data);
+                } catch (err) {
+                    clearFile(f, err.message || String(err));
+                    return;
+                }
+                text = tvgResult.svg;
+            } else if (isTvgFile(f)) {
+                clearFile(f, "Not a valid TinyVG file");
+                return;
+            } else {
+                text = new TextDecoder("utf-8").decode(data);
+            }
             setFile(f);
-            setSvgText(evt.target.result);
+            setSvgText(text);
+            setTvg(tvgResult ? { info: tvgResult.info, warnings: tvgResult.warnings } : undefined);
             // an <img> never runs scripts inside the SVG, unlike inlining it into the page
-            setPictureUrl(URL.createObjectURL(new Blob([evt.target.result], { type: "image/svg+xml" })));
+            setPictureUrl(URL.createObjectURL(new Blob([text], { type: "image/svg+xml" })));
             // like the header generator, a new file gets a fresh identifier
             setIdent(svgMakeIdentifier(prefix + svgBaseName(f.name)));
             setIdentEdited(false);
         };
         reader.onerror = () => setLoadError("Could not read the file");
-        reader.readAsText(f);
+        reader.readAsArrayBuffer(f);
     }
 
     const handleFileChange = (e) => {
@@ -135,15 +167,17 @@ const SvgGenerator = () => {
     }
 
     const stats = hasCode ? result.stats : undefined;
+    // warnings from the TVG to SVG conversion come first, then the code generator's
+    const warnings = hasCode ? [...(tvg ? tvg.warnings : []), ...result.warnings] : [];
     return (
         <>
             <div id="drop-target" onDrop={handleDropFiles} className={"border-drag"} onDragOver={(event) => event.preventDefault()}>
-                {!file && (<p>Select or drag an SVG file here</p>)}
+                {!file && (<p>Select or drag an SVG or TVG file here</p>)}
                 <div className="input-group">
                     <table border="0">
                         <tbody>
                             <tr>
-                                <td colSpan={2}><input id="file" ref={fileInput} type="file" accept=".svg,image/svg+xml" onChange={handleFileChange} /></td>
+                                <td colSpan={2}><input id="file" ref={fileInput} type="file" accept=".svg,.tvg,image/svg+xml" onChange={handleFileChange} /></td>
                             </tr>
                             {svgText && (<>
                                 <tr>
@@ -171,10 +205,17 @@ const SvgGenerator = () => {
                     <section>
                         File details:
                         <ul>
+                            <li>Format: <span className="fileType">{tvg ? "TinyVG" : "SVG"}</span>
+                                {tvg && (<span className="svgDetail"> ({tvg.info.colorEncoding}, {tvg.info.coordinateRange} units, 1/{formatNumber(Math.pow(2, tvg.info.scale))} scale)</span>)}
+                            </li>
                             {file.type && (<li>MIME: <span className="fileType">{file.type}</span></li>)}
                             <li>Size: <span className="fileSize">{formatNumber(file.size)} bytes</span></li>
                             {hasCode && (<>
                                 <li>Dimensions: <span className="fileDim">{formatDim(result.width)}x{formatDim(result.height)}</span></li>
+                                {tvg && (
+                                    <li>TVG commands: <span className="svgPath">{formatNumber(Object.values(tvg.info.commands).reduce((a, b) => a + b, 0))}</span>
+                                        <span className="svgDetail"> ({formatCounts(tvg.info.commands, TVG_COMMAND_ORDER)}; {formatNumber(tvg.info.colors)} palette colors)</span>
+                                    </li>)}
                                 <li>Shapes: <span className="svgShapes">{formatNumber(stats.shapes)}</span>
                                     {stats.shapes > 0 && (<span className="svgDetail"> ({formatCounts(stats.byElement)})</span>)}
                                 </li>
@@ -212,17 +253,17 @@ const SvgGenerator = () => {
                     {result && result.error && (<span className="error">Error: {result.error}</span>)}
                 </>)}
             </div><br />
-            {hasCode && result.warnings.length > 0 && (
+            {warnings.length > 0 && (
                 <section className="warnings">
-                    <h4>Warnings ({result.warnings.length})</h4>
+                    <h4>Warnings ({warnings.length})</h4>
                     <ul>
-                        {result.warnings.map((w, i) => (<li key={i}>{w}</li>))}
+                        {warnings.map((w, i) => (<li key={i}>{w}</li>))}
                     </ul>
                 </section>
             )}
             {pictureUrl && (
                 <div id="svgContainer">
-                    <img id="picture" src={pictureUrl} alt={file ? file.name : "SVG preview"}
+                    <img id="picture" src={pictureUrl} alt={file ? file.name : "SVG/TVG preview"}
                         width={hasCode ? Math.max(1, Math.ceil(result.width)) : undefined}
                         height={hasCode ? Math.max(1, Math.ceil(result.height)) : undefined} />
                 </div>
