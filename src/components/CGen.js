@@ -80,20 +80,40 @@ export const generateBinary = (data, width) => {
     return result;
 }
 
-export const generateStringLiteral = (name, data, isStatic) => {
+export const generateStringLiteral = (name, data, isStatic, isArduino) => {
+    let result = "";
     if (isStatic) {
-        return `static const char* ${name} = ${generateText(data, 18 + name.length)};`;
+        result = `static const char* ${name}`
+        if(isArduino) {
+            result += " PROGMEM";
+        }
+        result+= ` = ${generateText(data, 18 + name.length)};`;
+        return result;
     }
-    return `const char* ${name} = ${generateText(data, 18 + name.length)};`;
-
+    result = `const char* ${name}`
+    if(isArduino) {
+        result += " PROGMEM";
+    }
+    result+= ` = ${generateText(data, 18 + name.length)};`;
+    return result;
 }
 
-export const generateByteArrayLiteral = (name, data, isStatic, width) => {
+export const generateByteArrayLiteral = (name, data, isStatic, isArduino, width) => {
+    let result = "";
     if (isStatic) {
-        return `static const uint8_t ${name}[] = {${generateBinary(data,width)}};`;
+        result = `static const uint8_t ${name}[]`;
+        if(isArduino) {
+            result+= " PROGMEM";
+        }
+        result+=` = {${generateBinary(data,width)}};`;
+        return result;
     }
-    return `const uint8_t ${name}[] = {${generateBinary(data,width)}};`;
-
+    result = `const uint8_t ${name}[]`;
+    if(isArduino) {
+        result+= " PROGMEM";
+    }
+    result += ` = {${generateBinary(data,width)}};`;
+    return result;
 }
 export const toIdentifier = (name) => {
     let result = "";
